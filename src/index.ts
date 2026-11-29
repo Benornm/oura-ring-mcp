@@ -59,6 +59,21 @@ if (["auth", "logout", "status"].includes(command)) {
   process.exit(0);
 }
 
+if (["oauth:clients", "oauth:revoke"].includes(command)) {
+  // Owner-only management of registered MCP clients (Muse, Claude, etc.)
+  // on a hosted (HTTP) deployment. Talks directly to the configured store.
+  const { listOAuthClients, revokeOAuthClient } = await import(
+    "./auth/admin-cli.js"
+  );
+
+  if (command === "oauth:clients") {
+    await listOAuthClients();
+  } else {
+    await revokeOAuthClient(args[1]);
+  }
+  process.exit(process.exitCode ?? 0);
+}
+
 // ─────────────────────────────────────────────────────────────
 // Token Resolution
 // ─────────────────────────────────────────────────────────────

@@ -100,8 +100,10 @@ export class OuraClient {
     endpoint: string,
     params?: Record<string, string>
   ): Promise<OuraResponse<T>> {
+    const MAX_PAGES = 50; // guards against a misbehaving/looping next_token
     const merged: T[] = [];
     let nextToken: string | null | undefined;
+    let pages = 0;
 
     do {
       const pageParams: Record<string, string> = { ...(params ?? {}) };
@@ -111,7 +113,8 @@ export class OuraClient {
       const page = await this.fetch<OuraResponse<T>>(endpoint, pageParams);
       merged.push(...page.data);
       nextToken = page.next_token;
-    } while (nextToken);
+      pages += 1;
+    } while (nextToken && pages < MAX_PAGES);
 
     return { data: merged, next_token: null };
   }

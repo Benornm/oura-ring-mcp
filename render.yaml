@@ -1,6 +1,13 @@
 # Render Blueprint — free tier, single-user Oura MCP server.
 # Deploy: Render Dashboard -> New -> Blueprint -> select this repo.
 # Fill the sync:false values in the dashboard; never commit real secrets.
+#
+# Single instance only: this server's write-serialization and its
+# in-memory Oura token cache are per-process, not coordinated across
+# instances. Render's free plan can't autoscale anyway, so this holds
+# automatically — just don't add a paid plan with multiple instances
+# pointed at the same Upstash store without adding cross-instance
+# coordination first.
 services:
   - type: web
     name: oura-mcp
@@ -17,23 +24,33 @@ services:
         sync: false
       - key: OURA_CLIENT_SECRET
         sync: false
-      # Single-user lock: only this Oura account may authorize
+      # Single-user lock: only this Oura account may authorize.
+      # Required in production — the server refuses to start without it.
       - key: MCP_OWNER_EMAIL
         sync: false
-      # Upstash Redis (free tier) REST credentials for OAuth state persistence
+      # Exact redirect URIs of your own MCP clients (Muse, Claude),
+      # comma-separated. Required in production — the server refuses to
+      # start without it. This is the actual fix for open registration:
+      # only these redirect_uris may register as a client.
+      - key: MCP_ALLOWED_REDIRECT_URIS
+        sync: false
+      # Upstash Redis (free tier, no credit card) REST credentials for
+      # OAuth state persistence. Required in production.
       - key: UPSTASH_REDIS_REST_URL
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
         sync: false
-      # AES-256-GCM key encrypting tokens at rest in Redis.
-      # Generate with: openssl rand -base64 32  (keep it backed up —
-      # losing it means stored tokens can no longer be decrypted)
+      # AES-256-GCM key encrypting tokens at rest in Redis. Required in
+      # production. Generate with: openssl rand -base64 32 (keep it backed
+      # up — losing it means stored tokens can no longer be decrypted)
       - key: MCP_STORE_ENCRYPTION_KEY
         sync: false
       # Optional legacy static bearer (leave unset unless needed)
       - key: MCP_SECRET
         sync: false
-      # Set to false after your MCP client has registered, to close
-      # dynamic client registration
+      # Registration is closed by default (anything other than the literal
+      # string "true"). Set to "true" in the Render dashboard only while a
+      # new client first connects, then set it back — leaving this pinned
+      # to "true" here would reopen registration on every blueprint sync.
       - key: MCP_ALLOW_REGISTRATION
-        value: "true"
+        sync: false

@@ -54,6 +54,27 @@ describe("OuraClient", () => {
     });
   });
 
+  describe("setAccessToken", () => {
+    it("should update the token used on subsequent requests", async () => {
+      client.setAccessToken("new-token-456");
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve(sleepResponse),
+      });
+
+      await client.getSleep("2024-01-15", "2024-01-15");
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            Authorization: "Bearer new-token-456",
+          }),
+        })
+      );
+    });
+  });
+
   // ─────────────────────────────────────────────────────────────
   // Fetch behavior tests
   // ─────────────────────────────────────────────────────────────
@@ -130,6 +151,55 @@ describe("OuraClient", () => {
       await expect(client.getDailyActivity("2024-01-15", "2024-01-15")).rejects.toThrow(
         "Access denied: Your token doesn't have permission for this data"
       );
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  // Pagination
+  // ─────────────────────────────────────────────────────────────
+
+  describe("pagination", () => {
+    it("should follow next_token across multiple pages", async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              data: [{ ...sleepResponse.data[0], day: "2024-01-15" }],
+              next_token: "page-2",
+            }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              data: [{ ...sleepResponse.data[0], day: "2024-01-16" }],
+              next_token: null,
+            }),
+        });
+
+      const result = await client.getSleep("2024-01-15", "2024-01-15");
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      // Both pages were merged, then filtered back down to the requested day.
+      expect(result.data).toHaveLength(1);
+      expect(result.data[0].day).toBe("2024-01-15");
+    });
+
+    it("should stop following next_token after a bounded number of pages", async () => {
+      // Always hands back another next_token — simulates a misbehaving
+      // or looping API response, which must not hang the server forever.
+      mockFetch.mockImplementation(() =>
+        Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({ data: [sleepResponse.data[0]], next_token: "always-more" }),
+        })
+      );
+
+      await client.getSleep("2024-01-15", "2024-01-15");
+
+      expect(mockFetch).toHaveBeenCalledTimes(50);
     });
   });
 

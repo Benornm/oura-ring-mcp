@@ -10,30 +10,47 @@
  *   GET  /.well-known/oauth-authorization-server   — OAuth metadata discovery
  *   GET  /.well-known/oauth-protected-resource/mcp — Protected resource metadata
  *   POST /register                                  — Dynamic client registration
- *   GET  /authorize                                 — Redirects to Oura OAuth
+ *   GET  /authorize                                 — Renders a consent page naming the client
  *   POST /token                                     — Token exchange
  *   POST /revoke                                    — Token revocation
  *
- * Custom route:
- *   GET  /oauth/callback — Handles Oura's redirect after user authorizes
+ * Custom routes:
+ *   POST /consent/confirm — Owner clicks "Approve"; redirects on to Oura OAuth
+ *   GET  /oauth/callback  — Handles Oura's redirect after user authorizes
  *
- * A fresh McpServer instance is created per request (stateless mode) or per
- * session (stateful mode): the MCP SDK binds a server to a single transport,
- * so sharing one instance across requests fails with
- * "Already connected to a transport".
+ * A fresh McpServer and transport are created per request (stateless mode):
+ * the MCP SDK binds a server to a single transport, so sharing one instance
+ * across requests fails with "Already connected to a transport". Stateless
+ * mode also means Muse and Claude connecting at the same time never share
+ * any per-session server state — each request is fully independent.
  */
-import express, { Request, Response } from "express";
-import { randomUUID } from "node:crypto";
+import express, { Request, Response, NextFunction } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import {
   OuraMcpOAuthProvider,
+  consentCookieName,
   type OuraMcpOAuthProviderOptions,
 } from "../auth/mcp-oauth-provider.js";
 import { createStoreFromEnv } from "../auth/kv-store.js";
+import { safeEqual } from "../utils/net.js";
 import type { OuraClient } from "../client.js";
+
+/** Reads one cookie from the raw Cookie header (no cookie-parser dependency needed). */
+function readCookie(req: Request, name: string): string | undefined {
+  const header = req.headers.cookie;
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    }
+  }
+  return undefined;
+}
 
 // ─────────────────────────────────────────────────────────────
 // Types
@@ -44,8 +61,6 @@ export interface HttpTransportOptions {
   port?: number;
   /** Secret for bearer token auth (backward compat with MCP_SECRET) */
   secret?: string;
-  /** Enable stateless mode for horizontal scaling (default: true) */
-  stateless?: boolean;
   /** OuraClient instance to update when OAuth tokens are obtained */
   ouraClient?: OuraClient;
 }
@@ -74,73 +89,39 @@ function resolveBaseUrl(port: number): URL {
 // MCP Request Handlers
 // ─────────────────────────────────────────────────────────────
 
-function createMcpHandlers(
-  createServer: McpServerFactory,
-  stateless: boolean
-) {
-  const sessions = new Map<
-    string,
-    { server: McpServer; transport: StreamableHTTPServerTransport }
-  >();
-
+function createMcpHandlers(createServer: McpServerFactory) {
   const mcpHandler = async (req: Request, res: Response) => {
     console.error(`[MCP] ${req.method} ${req.path} request received`);
     try {
-      if (stateless) {
-        // One server + transport per request; release both when the
-        // response closes so the next request starts clean.
-        const server = createServer();
-        const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-        });
-        res.on("close", () => {
-          void transport.close();
-          void server.close();
-        });
-        await server.connect(transport);
-        await transport.handleRequest(req, res, req.body);
-        return;
-      }
-
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      let entry = sessionId ? sessions.get(sessionId) : undefined;
-
-      if (!entry) {
-        const newSessionId = randomUUID();
-        const server = createServer();
-        const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => newSessionId,
-        });
-        await server.connect(transport);
-        entry = { server, transport };
-        sessions.set(newSessionId, entry);
-        transport.onclose = () => {
-          sessions.delete(newSessionId);
-        };
-      }
-
-      await entry.transport.handleRequest(req, res, req.body);
+      // One server + transport per request; release both when the
+      // response closes so the next request starts clean. This is also
+      // what keeps Muse and Claude isolated from each other: neither can
+      // see or affect a server instance the other request is using.
+      const server = createServer();
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+      res.on("close", () => {
+        void transport.close();
+        void server.close();
+      });
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
     } catch (error) {
+      // Full detail stays server-side: it can include upstream Oura error
+      // bodies or internal state that shouldn't reach the client.
       console.error("MCP request error:", error);
       if (!res.headersSent) {
-        res.status(500).json({
-          error: "Internal server error",
-          message: error instanceof Error ? error.message : String(error),
-        });
+        res.status(500).json({ error: "Internal server error" });
       }
     }
   };
 
-  const mcpDeleteHandler = async (req: Request, res: Response) => {
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    const entry = sessionId ? sessions.get(sessionId) : undefined;
-    if (sessionId && entry) {
-      await entry.transport.close();
-      sessions.delete(sessionId);
-      res.status(200).json({ message: "Session closed" });
-    } else {
-      res.status(404).json({ error: "Session not found" });
-    }
+  // No server-side sessions exist in stateless mode, so DELETE (which
+  // exists to close a session) isn't a supported method here — 405, not
+  // 404, since the resource exists but doesn't support this operation.
+  const mcpDeleteHandler = async (_req: Request, res: Response) => {
+    res.status(405).json({ error: "Sessions are not supported (stateless mode)" });
   };
 
   return { mcpHandler, mcpDeleteHandler };
@@ -156,8 +137,8 @@ export async function startHttpServer(
 ): Promise<void> {
   const port = options.port ?? parseInt(process.env.PORT || "3000", 10);
   const secret = options.secret ?? process.env.MCP_SECRET;
-  const stateless = options.stateless ?? true;
   const ouraClient = options.ouraClient;
+  const isProduction = process.env.NODE_ENV === "production";
 
   const baseUrl = resolveBaseUrl(port);
 
@@ -171,6 +152,27 @@ export async function startHttpServer(
       "WARNING: No authentication configured!\n" +
         "Set OURA_CLIENT_ID + OURA_CLIENT_SECRET for OAuth, or MCP_SECRET for static auth."
     );
+  }
+
+  // Production is this server's single real-world deployment target
+  // (Render). None of these can safely fall back silently: without an
+  // owner check, anyone who completes Oura's consent screen becomes "the
+  // owner"; without a redirect allowlist, anyone can register a client.
+  if (isProduction && hasOuraOAuth) {
+    if (!process.env.MCP_OWNER_EMAIL) {
+      throw new Error(
+        "MCP_OWNER_EMAIL is required when NODE_ENV=production and Oura " +
+          "OAuth is configured — without it, anyone who completes the " +
+          "Oura consent screen becomes this server's authorized user."
+      );
+    }
+    if (!process.env.MCP_ALLOWED_REDIRECT_URIS) {
+      throw new Error(
+        "MCP_ALLOWED_REDIRECT_URIS is required when NODE_ENV=production " +
+          "and Oura OAuth is configured — set it to the exact callback " +
+          "URL(s) of your own MCP clients (Muse, Claude), comma-separated."
+      );
+    }
   }
 
   const app = express();
@@ -201,10 +203,7 @@ export async function startHttpServer(
     res.json({ status: "ok", service: "oura-mcp" });
   });
 
-  const { mcpHandler, mcpDeleteHandler } = createMcpHandlers(
-    createServer,
-    stateless
-  );
+  const { mcpHandler, mcpDeleteHandler } = createMcpHandlers(createServer);
 
   // ── OAuth Setup ──────────────────────────────────────────
 
@@ -225,7 +224,7 @@ export async function startHttpServer(
           return;
         }
         const [scheme, token] = authHeader.split(" ");
-        if (scheme !== "Bearer" || token !== secret) {
+        if (scheme !== "Bearer" || !token || !safeEqual(token, secret)) {
           res.status(401).json({ error: "Invalid credentials" });
           return;
         }
@@ -243,6 +242,12 @@ export async function startHttpServer(
     app.delete("/mcp", mcpDeleteHandler);
   } else {
     // Oura OAuth configured — set up full OAuth 2.1 flow
+    const allowedRedirectUris = process.env.MCP_ALLOWED_REDIRECT_URIS
+      ? process.env.MCP_ALLOWED_REDIRECT_URIS.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
     const providerOptions: OuraMcpOAuthProviderOptions = {
       baseUrl,
       ouraClientId: ouraClientId!,
@@ -250,6 +255,7 @@ export async function startHttpServer(
       staticSecret: secret,
       ownerEmail: process.env.MCP_OWNER_EMAIL,
       store: createStoreFromEnv(),
+      allowedRedirectUris,
       onOuraTokens: (accessToken, _refreshToken) => {
         if (ouraClient) {
           ouraClient.setAccessToken(accessToken);
@@ -260,41 +266,63 @@ export async function startHttpServer(
 
     const oauthProvider = new OuraMcpOAuthProvider(providerOptions);
 
-    // Restore durable OAuth state (clients, refresh tokens) and the owner's
-    // Oura tokens, so restarts and free-tier spin-downs don't force the
-    // owner through the authorization flow again.
+    // Restore durable OAuth state (clients, refresh tokens) and the
+    // owner's Oura tokens, so restarts and free-tier spin-downs don't
+    // force the owner through the authorization flow again.
+    //
+    // hydrate() itself already swallows corrupt/undecryptable data (not
+    // worth crash-looping over — a restart won't fix it) but deliberately
+    // lets a real transport failure (Upstash unreachable) propagate: that
+    // IS worth crashing startup for, since Render then restarts the
+    // container and a transient hiccup clears on its own. The alternative
+    // — starting up "successfully" with silently empty state — looks
+    // healthy (/health still says ok) while quietly missing real data,
+    // and the next write would overwrite the good data in the store with
+    // that emptiness. So this call is intentionally NOT wrapped in
+    // try/catch; letting it throw up through main() is the fix.
     await oauthProvider.hydrate();
+
+    // A dead Oura refresh token (revoked, or Oura down) is different: a
+    // restart won't fix that either, but unlike a store outage, the
+    // owner's only way to fix it is reaching /authorize — which needs
+    // the server to actually be up. So this one stays resilient.
     if (ouraClient) {
-      const stored = await oauthProvider.getPersistedOuraTokens();
-      if (stored) {
-        let accessToken = stored.accessToken;
-        const nowS = Math.floor(Date.now() / 1000);
-        if (stored.expiresAt && stored.expiresAt < nowS + 60) {
-          try {
-            const fresh = await oauthProvider.refreshOuraTokens(
-              stored.refreshToken
-            );
-            accessToken = fresh.accessToken;
-          } catch (error) {
-            console.error(
-              "Stored Oura token expired and refresh failed; " +
-                "re-authorization will be required:",
-              error
-            );
-          }
+      try {
+        const accessToken = await oauthProvider.getValidOuraAccessToken();
+        if (accessToken) {
+          ouraClient.setAccessToken(accessToken);
+          console.error("OuraClient restored from persisted OAuth tokens");
         }
-        ouraClient.setAccessToken(accessToken);
-        console.error("OuraClient restored from persisted OAuth tokens");
+      } catch (error) {
+        console.error(
+          "Failed to restore/refresh the Oura token at startup; starting " +
+            "without one (re-authorization will be required):",
+          error
+        );
       }
     }
 
-    // Single-user deployments can close dynamic client registration once
-    // their MCP client is registered (MCP_ALLOW_REGISTRATION=false).
-    if (process.env.MCP_ALLOW_REGISTRATION === "false") {
+    // This server keeps its write-serialization (and the OuraClient's
+    // in-memory token) scoped to a single process. Render's free plan
+    // can't autoscale, so this holds automatically — but don't run more
+    // than one instance of this service against the same Upstash store.
+    console.error(
+      "Single-instance assumption: concurrent-write protection and the " +
+        "cached Oura token are per-process, not coordinated across instances."
+    );
+
+    // Registration defaults to CLOSED: open dynamic client registration is
+    // what let a stranger's client register at all (see the redirect-uri
+    // allowlist above, which is the primary guard). Set
+    // MCP_ALLOW_REGISTRATION=true only while adding a new client, then
+    // unset it again.
+    if (process.env.MCP_ALLOW_REGISTRATION !== "true") {
       app.post("/register", (_req, res) => {
         res.status(403).json({ error: "registration_closed" });
       });
-      console.error("Dynamic client registration disabled");
+      console.error(
+        "Dynamic client registration disabled (set MCP_ALLOW_REGISTRATION=true temporarily to add a client)"
+      );
     }
 
     // Mount OAuth endpoints (metadata, authorize, token, register, revoke)
@@ -308,7 +336,45 @@ export async function startHttpServer(
         resourceServerUrl: baseUrl,
         resourceName: "Oura MCP Server",
         scopesSupported: [],
+        // The SDK defaults every confidential client's secret to expire
+        // 30 days after registration, which is a hard wall that ignores
+        // activity — it would force Muse/Claude to fully re-register
+        // every month even though their MCP refresh tokens keep sliding
+        // forward on daily use. 0 means "never expires" (same convention
+        // this codebase already uses for StoredOuraTokens.expiresAt).
+        clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
       })
+    );
+
+    // Consent confirmation: the owner lands on the page `authorize()`
+    // rendered (naming the requesting client) and clicks "Approve" here
+    // before we redirect on to Oura's own consent screen. POST (not GET)
+    // because a GET <form> drops its action's query string on submit —
+    // the state travels as a hidden field instead. The route lives at
+    // /consent/confirm (not under /authorize) so it doesn't depend on
+    // where the SDK's own router happens to stop matching /authorize/*.
+    app.post(
+      "/consent/confirm",
+      express.urlencoded({ extended: false }),
+      async (req: Request, res: Response) => {
+        try {
+          const state = req.body?.state as string;
+          const cookieName = consentCookieName(state ?? "");
+          const consentToken = readCookie(req, cookieName);
+          const ouraAuthUrl = await oauthProvider.confirmAuthorization(
+            state,
+            consentToken
+          );
+          res.clearCookie(cookieName, { path: "/consent/confirm" });
+          res.redirect(302, ouraAuthUrl);
+        } catch (err) {
+          console.error("Authorization confirmation error:", err);
+          res.status(400).send(
+            `<html><body><h2>Authorization request expired or invalid.</h2>
+          <p>Please try connecting again from your MCP client.</p></body></html>`
+          );
+        }
+      }
     );
 
     // Oura OAuth callback — handles redirect from Oura after user authorizes
@@ -319,11 +385,11 @@ export async function startHttpServer(
         const error = req.query.error as string;
 
         if (error) {
-          const description = req.query.error_description as string;
+          console.error("Oura authorization failed:", error, req.query.error_description);
           res.status(400).send(
             `<html><body>
               <h2>Authorization failed</h2>
-              <p>${description || error}</p>
+              <p>Oura declined this authorization request.</p>
               <p>You can close this window.</p>
             </body></html>`
           );
@@ -339,11 +405,14 @@ export async function startHttpServer(
         const redirectUrl = await oauthProvider.handleOuraCallback(code, state);
         res.redirect(302, redirectUrl);
       } catch (err) {
+        // Log the detail server-side only — Oura's raw error body or our
+        // own messages may describe internal state and shouldn't reach an
+        // unauthenticated browser (this endpoint has no bearer auth yet).
         console.error("OAuth callback error:", err);
         res.status(500).send(
           `<html><body>
             <h2>Authorization error</h2>
-            <p>${err instanceof Error ? err.message : String(err)}</p>
+            <p>Something went wrong completing authorization. Please try again.</p>
             <p>You can close this window.</p>
           </body></html>`
         );
@@ -353,12 +422,34 @@ export async function startHttpServer(
     // Protect MCP endpoint with bearer auth
     const bearerAuth = requireBearerAuth({ verifier: oauthProvider });
 
+    // Refresh the owner's Oura access token on demand (not just at
+    // startup) before each MCP call, whichever client — Muse or Claude —
+    // happens to make it. Concurrent requests share one in-flight refresh
+    // (see getValidOuraAccessToken), so this is safe to run on every call.
+    const ensureFreshOuraToken = async (
+      _req: Request,
+      _res: Response,
+      next: NextFunction
+    ) => {
+      if (ouraClient) {
+        try {
+          const token = await oauthProvider.getValidOuraAccessToken();
+          if (token) {
+            ouraClient.setAccessToken(token);
+          }
+        } catch (error) {
+          console.error("Failed to refresh Oura access token:", error);
+        }
+      }
+      next();
+    };
+
     // Mount MCP handlers at both / and /mcp for compatibility
-    app.post("/", bearerAuth, mcpHandler);
-    app.get("/", bearerAuth, mcpHandler);
+    app.post("/", bearerAuth, ensureFreshOuraToken, mcpHandler);
+    app.get("/", bearerAuth, ensureFreshOuraToken, mcpHandler);
     app.delete("/", bearerAuth, mcpDeleteHandler);
-    app.post("/mcp", bearerAuth, mcpHandler);
-    app.get("/mcp", bearerAuth, mcpHandler);
+    app.post("/mcp", bearerAuth, ensureFreshOuraToken, mcpHandler);
+    app.get("/mcp", bearerAuth, ensureFreshOuraToken, mcpHandler);
     app.delete("/mcp", bearerAuth, mcpDeleteHandler);
 
     console.error("OAuth 2.1 authentication enabled (Oura proxy)");

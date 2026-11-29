@@ -27,7 +27,11 @@ import type {
   AuthorizationParams,
 } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
-import { InvalidGrantError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import {
+  InvalidClientMetadataError,
+  InvalidGrantError,
+  InvalidTokenError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type {
   OAuthClientInformationFull,
@@ -36,8 +40,33 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   MemoryKeyValueStore,
+  CorruptValueError,
   type KeyValueStore,
 } from "./kv-store.js";
+import { fetchWithRetry, safeEqual } from "../utils/net.js";
+
+/**
+ * Cookie name for a pending authorization's consent token, keyed by the
+ * Oura state so concurrent flows (e.g. approving Muse and Claude in the
+ * same browser around the same time) don't collide on one shared cookie.
+ */
+export function consentCookieName(ouraState: string): string {
+  return `oura_consent_${ouraState}`;
+}
+
+function escapeHtml(input: string): string {
+  return input.replace(
+    /[&<>"']/g,
+    (c) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[c]!
+  );
+}
 
 // ─────────────────────────────────────────────────────────────
 // Oura OAuth Constants
@@ -75,6 +104,13 @@ interface PendingAuth {
   state?: string;
   scopes: string[];
   createdAt: number;
+  /**
+   * Bound to an HttpOnly cookie set when the consent page was rendered.
+   * Confirming requires the same browser that saw the consent page, so
+   * sending someone the confirm link directly (skipping the page that
+   * names the client) doesn't work.
+   */
+  consentToken: string;
 }
 
 interface AuthCodeEntry {
@@ -94,18 +130,22 @@ interface TokenEntry {
 interface RefreshTokenEntry {
   clientId: string;
   scopes: string[];
+  /** Epoch ms after which this refresh token is no longer accepted. */
+  expiresAt: number;
 }
 
 const AUTH_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const ACCESS_TOKEN_TTL_S = 3600; // 1 hour
+const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+const OURA_REFRESH_BUFFER_S = 60; // refresh this long before actual expiry
 
 // Keys for the durable collections mirrored into the key-value store.
 // Only long-lived state is persisted: registered clients, refresh tokens,
 // and the owner's Oura tokens. Auth codes, pending authorizations and
 // access tokens are short-lived and intentionally memory-only.
-const CLIENTS_KEY = "oauth:clients";
-const REFRESH_TOKENS_KEY = "oauth:refresh_tokens";
-const OURA_TOKENS_KEY = "oura:tokens";
+export const CLIENTS_KEY = "oauth:clients";
+export const REFRESH_TOKENS_KEY = "oauth:refresh_tokens";
+export const OURA_TOKENS_KEY = "oura:tokens";
 
 /** The owner's Oura tokens as persisted across restarts */
 export interface StoredOuraTokens {
@@ -138,6 +178,14 @@ export interface OuraMcpOAuthProviderOptions {
    * tokens). Defaults to in-memory, which loses state on restart.
    */
   store?: KeyValueStore;
+  /**
+   * Exact redirect URIs allowed to register as an MCP client (e.g. Claude's
+   * and Muse's callback URLs). When set, dynamic client registration
+   * rejects any client whose redirect_uris aren't all in this list, which
+   * is what stops a stranger from registering their own client and getting
+   * the owner to approve it. Leave unset only for local/dev use.
+   */
+  allowedRedirectUris?: string[];
   /** Called when new Oura tokens are obtained via OAuth */
   onOuraTokens?: (accessToken: string, refreshToken: string) => void;
 }
@@ -159,7 +207,20 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   private staticSecret: string | undefined;
   private ownerEmail: string | undefined;
   private store: KeyValueStore;
+  private allowedRedirectUris: string[] | undefined;
   private onOuraTokens?: (accessToken: string, refreshToken: string) => void;
+
+  // In-memory cache of the owner's Oura tokens, kept fresh across requests
+  // from both MCP clients (Muse and Claude) without re-reading the store
+  // on every call. A single in-flight refresh is shared so concurrent
+  // requests never race to rotate the same Oura refresh token.
+  private ouraTokens: StoredOuraTokens | null = null;
+  private ouraRefreshInFlight: Promise<StoredOuraTokens> | null = null;
+
+  // Serializes writes to the durable store so two concurrent persists (e.g.
+  // Muse and Claude refreshing at the same moment) can't race and have the
+  // earlier snapshot overwrite the later one.
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: OuraMcpOAuthProviderOptions) {
     this.ouraClientId = options.ouraClientId;
@@ -168,73 +229,160 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     this.staticSecret = options.staticSecret;
     this.ownerEmail = options.ownerEmail;
     this.store = options.store ?? new MemoryKeyValueStore();
+    this.allowedRedirectUris = options.allowedRedirectUris;
     this.onOuraTokens = options.onOuraTokens;
+  }
+
+  /** Runs `fn` after any writes already queued, so persists never race. */
+  private enqueueWrite(fn: () => Promise<void>): Promise<void> {
+    const run = this.writeQueue.then(fn);
+    // Keep the chain alive even if this write fails, so later writes still
+    // run; the caller still sees (and can act on) this write's rejection.
+    this.writeQueue = run.catch(() => undefined);
+    return run;
   }
 
   // ── Persistence ────────────────────────────────────────────
 
   /**
-   * Load durable state (registered clients, refresh tokens) from the store
-   * into memory. Call once at startup; failures are logged, not fatal.
+   * Reads one durable key, distinguishing a transport failure (can't
+   * reach the store at all) from a corrupt/undecryptable value. Only the
+   * latter is swallowed: restarting doesn't fix corrupt data, so hiding
+   * it is what stops a permanent crash-restart loop. A transport failure
+   * is different — it's usually transient, fetchWithRetry already tried
+   * once more, and letting it propagate (crashing startup, Render
+   * restarts the container) is the correct recovery, not a problem to
+   * paper over. Silently starting "empty" instead would be worse: the
+   * server would look fine (/health still says ok) while quietly missing
+   * real state, and the next write would overwrite the good data in the
+   * store with that emptiness.
    */
-  async hydrate(): Promise<void> {
+  private async readHydrateKey(key: string): Promise<string | null> {
     try {
-      const clientsJson = await this.store.get(CLIENTS_KEY);
-      if (clientsJson) {
+      return await this.store.get(key);
+    } catch (error) {
+      if (error instanceof CorruptValueError) {
+        console.error(`Corrupt data for "${key}" (starting with none):`, error);
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async hydrate(): Promise<void> {
+    const [clientsJson, refreshJson, ouraJson] = await Promise.all([
+      this.readHydrateKey(CLIENTS_KEY),
+      this.readHydrateKey(REFRESH_TOKENS_KEY),
+      this.readHydrateKey(OURA_TOKENS_KEY),
+    ]);
+
+    if (clientsJson) {
+      try {
         const clients = JSON.parse(clientsJson) as OAuthClientInformationFull[];
         for (const client of clients) {
+          // Normalize any secret expiry stored before clientSecretExpirySeconds
+          // was set to 0 (http.ts) — otherwise a client registered under an
+          // older build keeps its original 30-day wall even after this fix.
+          if (client.client_secret && client.client_secret_expires_at) {
+            client.client_secret_expires_at = 0;
+          }
           this.clients.set(client.client_id, client);
         }
+      } catch (error) {
+        console.error(`Corrupt JSON for "${CLIENTS_KEY}" (starting with none):`, error);
       }
-      const refreshJson = await this.store.get(REFRESH_TOKENS_KEY);
-      if (refreshJson) {
-        const entries = JSON.parse(refreshJson) as Record<
-          string,
-          RefreshTokenEntry
-        >;
+    }
+
+    if (refreshJson) {
+      try {
+        const entries = JSON.parse(refreshJson) as Record<string, RefreshTokenEntry>;
         for (const [token, entry] of Object.entries(entries)) {
           this.refreshTokens.set(token, entry);
         }
+      } catch (error) {
+        console.error(`Corrupt JSON for "${REFRESH_TOKENS_KEY}" (starting with none):`, error);
       }
-      if (this.clients.size || this.refreshTokens.size) {
-        console.error(
-          `OAuth state restored: ${this.clients.size} client(s), ` +
-            `${this.refreshTokens.size} refresh token(s)`
+    }
+
+    if (ouraJson) {
+      try {
+        this.ouraTokens = JSON.parse(ouraJson) as StoredOuraTokens;
+      } catch (error) {
+        console.error(`Corrupt JSON for "${OURA_TOKENS_KEY}" (starting with none):`, error);
+      }
+    }
+
+    // Warn (but don't touch) any already-registered client whose
+    // redirect_uris no longer match the current allowlist — e.g. it
+    // registered before the allowlist was set or tightened. This used to
+    // auto-delete such clients on every startup, which is destructive in
+    // exactly the case that matters most: a typo in
+    // MCP_ALLOWED_REDIRECT_URIS (or Muse/Claude changing their callback
+    // path) would silently wipe real, legitimate registrations from the
+    // store. Registration-time enforcement (registerClient, above) plus
+    // `oauth:revoke` already cover the actual threat (a stray client
+    // registered during a mistakenly-open window); a mismatch found here
+    // is just surfaced for the owner to act on deliberately.
+    if (this.allowedRedirectUris) {
+      for (const [id, client] of this.clients) {
+        const uris = (client.redirect_uris ?? []).map((u) => String(u));
+        if (!uris.every((u) => this.allowedRedirectUris!.includes(u))) {
+          console.error(
+            `WARNING: registered client ${id} (${client.client_name || "unnamed"}) has ` +
+              "redirect_uris outside the current MCP_ALLOWED_REDIRECT_URIS. It still " +
+              `works. If it shouldn't: npx oura-ring-mcp oauth:revoke ${id}`
+          );
+        }
+      }
+    }
+
+    if (this.clients.size || this.refreshTokens.size || this.ouraTokens) {
+      console.error(
+        `OAuth state restored: ${this.clients.size} client(s), ` +
+          `${this.refreshTokens.size} refresh token(s), ` +
+          `Oura tokens ${this.ouraTokens ? "present" : "absent"}`
+      );
+    }
+  }
+
+  private persistClients(): Promise<void> {
+    return this.enqueueWrite(async () => {
+      try {
+        await this.store.set(
+          CLIENTS_KEY,
+          JSON.stringify([...this.clients.values()])
         );
+      } catch (error) {
+        console.error("Failed to persist OAuth clients:", error);
+        throw error;
       }
-    } catch (error) {
-      console.error("Failed to restore OAuth state from store:", error);
-    }
+    });
   }
 
-  private async persistClients(): Promise<void> {
-    try {
-      await this.store.set(
-        CLIENTS_KEY,
-        JSON.stringify([...this.clients.values()])
-      );
-    } catch (error) {
-      console.error("Failed to persist OAuth clients:", error);
-    }
+  private persistRefreshTokens(): Promise<void> {
+    return this.enqueueWrite(async () => {
+      try {
+        await this.store.set(
+          REFRESH_TOKENS_KEY,
+          JSON.stringify(Object.fromEntries(this.refreshTokens))
+        );
+      } catch (error) {
+        console.error("Failed to persist refresh tokens:", error);
+        throw error;
+      }
+    });
   }
 
-  private async persistRefreshTokens(): Promise<void> {
-    try {
-      await this.store.set(
-        REFRESH_TOKENS_KEY,
-        JSON.stringify(Object.fromEntries(this.refreshTokens))
-      );
-    } catch (error) {
-      console.error("Failed to persist refresh tokens:", error);
-    }
-  }
-
-  private async persistOuraTokens(tokens: StoredOuraTokens): Promise<void> {
-    try {
-      await this.store.set(OURA_TOKENS_KEY, JSON.stringify(tokens));
-    } catch (error) {
-      console.error("Failed to persist Oura tokens:", error);
-    }
+  private persistOuraTokens(tokens: StoredOuraTokens): Promise<void> {
+    return this.enqueueWrite(async () => {
+      try {
+        await this.store.set(OURA_TOKENS_KEY, JSON.stringify(tokens));
+        this.ouraTokens = tokens;
+      } catch (error) {
+        console.error("Failed to persist Oura tokens:", error);
+        throw error;
+      }
+    });
   }
 
   /** Read the owner's persisted Oura tokens, if any. */
@@ -249,23 +397,61 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   }
 
   /**
+   * Return an Oura access token that is valid right now, refreshing it
+   * first if it's missing or close to expiry. Concurrent callers (Muse and
+   * Claude can both hit this from separate requests at once) share a
+   * single in-flight refresh so the rotating Oura refresh token is only
+   * ever used once per rotation.
+   */
+  async getValidOuraAccessToken(): Promise<string | null> {
+    if (!this.ouraTokens) {
+      this.ouraTokens = await this.getPersistedOuraTokens();
+    }
+    if (!this.ouraTokens) {
+      return null;
+    }
+
+    const nowS = Math.floor(Date.now() / 1000);
+    const freshEnough =
+      !this.ouraTokens.expiresAt ||
+      this.ouraTokens.expiresAt > nowS + OURA_REFRESH_BUFFER_S;
+    if (freshEnough) {
+      return this.ouraTokens.accessToken;
+    }
+
+    if (!this.ouraRefreshInFlight) {
+      this.ouraRefreshInFlight = this.refreshOuraTokens(
+        this.ouraTokens.refreshToken
+      ).finally(() => {
+        this.ouraRefreshInFlight = null;
+      });
+    }
+    const refreshed = await this.ouraRefreshInFlight;
+    return refreshed.accessToken;
+  }
+
+  /**
    * Refresh the owner's Oura tokens with Oura's token endpoint and persist
-   * the rotated pair. Used at startup when the stored access token expired
-   * while the server was asleep.
+   * the rotated pair. Called lazily whenever the cached access token is
+   * close to expiry (see `getValidOuraAccessToken`), not just at startup.
    */
   async refreshOuraTokens(refreshToken: string): Promise<StoredOuraTokens> {
-    const response = await fetch(OURA_TOKEN_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
+    const response = await fetchWithRetry(
+      OURA_TOKEN_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+          client_id: this.ouraClientId,
+          client_secret: this.ouraClientSecret,
+        }),
       },
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        client_id: this.ouraClientId,
-        client_secret: this.ouraClientSecret,
-      }),
-    });
+      { timeoutMs: 15_000, retries: 1 }
+    );
 
     if (!response.ok) {
       const body = await response.text();
@@ -285,9 +471,56 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
         ? Math.floor(Date.now() / 1000) + data.expires_in
         : 0,
     };
-    await this.persistOuraTokens(tokens);
-    console.error("Oura tokens refreshed and persisted");
+
+    // Oura's refresh token is single-use, so the pair above is already
+    // the only valid one in existence the moment this call succeeds.
+    // Update memory and notify the caller (OuraClient) FIRST, so a
+    // transient Upstash hiccup on the persist below can't throw this
+    // pair away — that would be strictly worse than the bug this method
+    // exists to fix (S2). The write queue still tries to persist it, and
+    // logs loudly rather than silently if that fails.
+    this.ouraTokens = tokens;
+    if (this.onOuraTokens) {
+      this.onOuraTokens(tokens.accessToken, tokens.refreshToken);
+    }
+    try {
+      // Still serialized through the write queue (consistent ordering
+      // with any concurrent handleOuraCallback persist), just not via
+      // persistOuraTokens() since this.ouraTokens is already set above.
+      await this.enqueueWrite(() =>
+        this.store.set(OURA_TOKENS_KEY, JSON.stringify(tokens))
+      );
+      console.error("Oura tokens refreshed and persisted");
+    } catch (error) {
+      console.error(
+        "Oura tokens refreshed but failed to persist (continuing with the " +
+          "new token in memory; will retry on the next write; a restart " +
+          "before a successful persist will require re-authorization):",
+        error
+      );
+    }
     return tokens;
+  }
+
+  /** Remove auth material older than its TTL so maps don't grow forever. */
+  private sweepExpired(): void {
+    const now = Date.now();
+    for (const [state, pending] of this.pendingAuths) {
+      if (now - pending.createdAt > AUTH_CODE_TTL_MS) {
+        this.pendingAuths.delete(state);
+      }
+    }
+    for (const [code, entry] of this.authCodes) {
+      if (now - entry.createdAt > AUTH_CODE_TTL_MS) {
+        this.authCodes.delete(code);
+      }
+    }
+    const nowS = Math.floor(now / 1000);
+    for (const [token, entry] of this.accessTokens) {
+      if (entry.expiresAt < nowS) {
+        this.accessTokens.delete(token);
+      }
+    }
   }
 
   // ── Client Registration Store ──────────────────────────────
@@ -299,28 +532,100 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
         return self.clients.get(clientId);
       },
       registerClient(
+        // The type says client_id/client_id_issued_at are absent, but the
+        // SDK's registration handler actually sets them (and client_secret,
+        // and client_secret_expires_at) before calling this — the ?? below
+        // only covers the documented contract if that ever changes.
         clientMetadata: Omit<
           OAuthClientInformationFull,
           "client_id" | "client_id_issued_at"
-        >
+        > &
+          Partial<Pick<OAuthClientInformationFull, "client_id" | "client_id_issued_at">>
       ): OAuthClientInformationFull {
-        const clientId = randomUUID();
-        const clientSecret = randomBytes(32).toString("hex");
+        // Closing this down is the actual fix for the confused-deputy
+        // takeover: without an allowlist, anyone can register a client,
+        // send the (already-authenticated) owner an /authorize link, and
+        // walk away with a durable token to the owner's health data. Only
+        // the exact redirect URIs of the owner's own clients (Muse,
+        // Claude) may register.
+        if (self.allowedRedirectUris) {
+          const requested = (clientMetadata.redirect_uris ?? []).map((u) =>
+            String(u)
+          );
+          const allAllowed =
+            requested.length > 0 &&
+            requested.every((u) => self.allowedRedirectUris!.includes(u));
+          if (!allAllowed) {
+            throw new InvalidClientMetadataError(
+              "redirect_uris must match an allowed client (set " +
+                "MCP_ALLOWED_REDIRECT_URIS to authorize a new one)"
+            );
+          }
+        } else {
+          console.error(
+            "WARNING: MCP_ALLOWED_REDIRECT_URIS is not set — registration " +
+              "is open to any redirect_uri. Set it before exposing this " +
+              "server beyond local testing."
+          );
+        }
+
+        // Use the SDK's own client_id/client_secret (and
+        // client_secret_expires_at, zeroed out via clientRegistrationOptions
+        // in http.ts so it never expires) rather than regenerating them:
+        // regenerating a secret here used to unconditionally overwrite the
+        // SDK's deliberate `undefined` for a public
+        // (token_endpoint_auth_method: "none") client, which then required
+        // a secret such a client would never send.
+        const clientId = clientMetadata.client_id ?? randomUUID();
         const client: OAuthClientInformationFull = {
           ...clientMetadata,
           client_id: clientId,
-          client_secret: clientSecret,
-          client_id_issued_at: Math.floor(Date.now() / 1000),
+          client_id_issued_at:
+            clientMetadata.client_id_issued_at ?? Math.floor(Date.now() / 1000),
         };
         self.clients.set(clientId, client);
         console.error(`OAuth client registered: ${clientId}`);
-        // Registration is synchronous in the SDK store interface; persist
-        // in the background. The record is also persisted (awaited) when
-        // the client completes its first token exchange.
-        void self.persistClients();
+        // Registration is synchronous in the SDK store interface, so this
+        // persist runs in the background — but still with a .catch, since
+        // an unhandled rejection here would crash the whole process on a
+        // transient Upstash hiccup. The record is also persisted (awaited)
+        // when the client completes its first token exchange.
+        self.persistClients().catch((error) => {
+          console.error(
+            `Failed to persist newly registered client ${clientId} (will retry on next write):`,
+            error
+          );
+        });
         return client;
       },
     };
+  }
+
+  /** List registered clients (for an owner-run admin CLI, never exposed over HTTP). */
+  listClients(): OAuthClientInformationFull[] {
+    return [...this.clients.values()];
+  }
+
+  /**
+   * Revoke a registered client: removes its registration and any refresh
+   * tokens it holds, so it can no longer obtain or refresh access tokens.
+   * Existing access tokens expire naturally within the hour. Intended for
+   * an owner-run admin CLI, not an HTTP endpoint.
+   */
+  async revokeClient(clientId: string): Promise<boolean> {
+    const existed = this.clients.delete(clientId);
+    for (const [token, entry] of this.refreshTokens) {
+      if (entry.clientId === clientId) {
+        this.refreshTokens.delete(token);
+      }
+    }
+    for (const [token, entry] of this.accessTokens) {
+      if (entry.clientId === clientId) {
+        this.accessTokens.delete(token);
+      }
+    }
+    await Promise.all([this.persistClients(), this.persistRefreshTokens()]);
+    return existed;
   }
 
   // ── Authorization (redirects to Oura) ──────────────────────
@@ -330,10 +635,18 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     params: AuthorizationParams,
     res: Response
   ): Promise<void> {
-    // Generate a state token to track this pending authorization
-    const ouraState = randomUUID();
+    this.sweepExpired();
 
-    // Store the pending auth so we can complete it after Oura callback
+    // Generate a state token to track this pending authorization, and a
+    // separate consent token bound to an HttpOnly cookie. The cookie is
+    // what stops someone from skipping the consent page entirely: they
+    // could load /authorize themselves to read the ouraState out of the
+    // page and send the owner a direct link to /consent/confirm, but
+    // without the cookie (set in whichever browser actually loaded the
+    // consent page) that confirm call is rejected.
+    const ouraState = randomUUID();
+    const consentToken = randomBytes(24).toString("base64url");
+
     this.pendingAuths.set(ouraState, {
       clientId: client.client_id,
       codeChallenge: params.codeChallenge,
@@ -341,17 +654,89 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
       state: params.state,
       scopes: params.scopes || [],
       createdAt: Date.now(),
+      consentToken,
     });
 
-    // Redirect user to Oura's OAuth authorization page
+    const isHttps = this.callbackUrl.startsWith("https:");
+    // Named per-state (not one fixed cookie name) so approving Muse and
+    // Claude's connector flows in the same browser around the same time
+    // — e.g. adding both right after deploying — doesn't have the second
+    // one overwrite the first's cookie before it's confirmed.
+    res.cookie(consentCookieName(ouraState), consentToken, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: isHttps,
+      maxAge: AUTH_CODE_TTL_MS,
+      path: "/consent/confirm",
+    });
+    // Defense in depth against clickjacking the Approve button.
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+
+    // Explicit consent screen: this is what lets the owner actually see
+    // and knowingly approve which client (Muse vs Claude, or anything
+    // else registered) is about to get access, instead of a single click
+    // on a link silently granting access to whichever client sent it. The
+    // client ID is shown too, since a client's display name is whatever
+    // it chose at registration and isn't proof of identity on its own.
+    const clientName = escapeHtml(client.client_name || "(unnamed client)");
+    const clientIdLabel = escapeHtml(client.client_id);
+    const redirectHost = escapeHtml(
+      (() => {
+        try {
+          return new URL(params.redirectUri).host;
+        } catch {
+          return params.redirectUri;
+        }
+      })()
+    );
+    res.status(200).send(`<!DOCTYPE html>
+<html><head><title>Authorize access</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 480px; margin: 48px auto; line-height: 1.5;">
+  <h2>Authorize "${clientName}"?</h2>
+  <p>Client ID: <code>${clientIdLabel}</code></p>
+  <p>This application (redirecting to <strong>${redirectHost}</strong>) is asking
+  to connect to your Oura health data through this server.</p>
+  <p>Only approve this if you recognize it as one of your own MCP clients.</p>
+  <form method="POST" action="/consent/confirm">
+    <input type="hidden" name="state" value="${escapeHtml(ouraState)}">
+    <button type="submit" style="font-size: 1rem; padding: 0.5em 1.5em;">Approve</button>
+  </form>
+</body></html>`);
+  }
+
+  /**
+   * Called when the owner clicks "Approve" on the consent screen. Looks up
+   * the pending authorization by its (unguessable, server-generated) state
+   * token, checks the consent cookie matches, and returns the Oura
+   * authorization URL to redirect to.
+   */
+  async confirmAuthorization(
+    ouraState: string,
+    consentToken: string | undefined
+  ): Promise<string> {
+    this.sweepExpired();
+    const pending = this.pendingAuths.get(ouraState);
+    if (!pending) {
+      throw new Error("Invalid or expired authorization request");
+    }
+    if (Date.now() - pending.createdAt > AUTH_CODE_TTL_MS) {
+      this.pendingAuths.delete(ouraState);
+      throw new Error("Authorization request expired");
+    }
+    if (!consentToken || !safeEqual(consentToken, pending.consentToken)) {
+      throw new Error(
+        "Consent could not be verified in this browser session — open the authorization link again"
+      );
+    }
+
     const ouraAuthUrl = new URL(OURA_AUTHORIZE_URL);
     ouraAuthUrl.searchParams.set("response_type", "code");
     ouraAuthUrl.searchParams.set("client_id", this.ouraClientId);
     ouraAuthUrl.searchParams.set("redirect_uri", this.callbackUrl);
     ouraAuthUrl.searchParams.set("scope", OURA_SCOPES.join(" "));
     ouraAuthUrl.searchParams.set("state", ouraState);
-
-    res.redirect(302, ouraAuthUrl.toString());
+    return ouraAuthUrl.toString();
   }
 
   // ── Oura Callback Handler ─────────────────────────────────
@@ -361,6 +746,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     ouraCode: string,
     ouraState: string
   ): Promise<string> {
+    this.sweepExpired();
     // Look up the pending authorization
     const pending = this.pendingAuths.get(ouraState);
     if (!pending) {
@@ -450,9 +836,10 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     client: OAuthClientInformationFull,
     authorizationCode: string,
     _codeVerifier?: string,
-    _redirectUri?: string,
+    redirectUri?: string,
     _resource?: URL
   ): Promise<OAuthTokens> {
+    this.sweepExpired();
     const entry = this.authCodes.get(authorizationCode);
     if (!entry || entry.clientId !== client.client_id) {
       throw new InvalidGrantError("Invalid authorization code");
@@ -463,11 +850,27 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Authorization code expired");
     }
 
+    // OAuth 2.1 requires the redirect_uri at exchange to match the one
+    // used at /authorize; PKCE covers most of the same risk, but this is
+    // a one-line check against a code-interception attack.
+    if (redirectUri && redirectUri !== entry.redirectUri) {
+      throw new InvalidGrantError("redirect_uri does not match authorization request");
+    }
+
     // Delete used code (one-time use per OAuth spec)
     this.authCodes.delete(authorizationCode);
 
     const tokens = this.issueTokenPair(client.client_id, entry.scopes);
-    await this.persistRefreshTokens();
+    try {
+      await this.persistRefreshTokens();
+    } catch (error) {
+      // Don't hand out tokens we couldn't durably save — the client gets
+      // server_error and should retry /authorize from scratch (the auth
+      // code is already consumed either way, per spec).
+      this.accessTokens.delete(tokens.access_token);
+      this.refreshTokens.delete(tokens.refresh_token!);
+      throw error;
+    }
     return tokens;
   }
 
@@ -482,11 +885,44 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Invalid refresh token");
     }
 
+    if (Date.now() > entry.expiresAt) {
+      this.refreshTokens.delete(refreshToken);
+      try {
+        await this.persistRefreshTokens();
+      } catch {
+        // The token is dead either way (expired) — a transient persist
+        // failure here shouldn't turn a clean "please re-authorize" into
+        // a confusing server_error. The dangling entry in the durable
+        // store gets cleaned up on the next successful write regardless.
+      }
+      throw new InvalidGrantError("Refresh token expired");
+    }
+
+    // A refresh may only narrow scopes, never widen them beyond what was
+    // originally granted.
+    if (scopes && !scopes.every((s) => entry.scopes.includes(s))) {
+      throw new InvalidGrantError("Cannot request scopes beyond the original grant");
+    }
+
     // Rotate refresh token
     this.refreshTokens.delete(refreshToken);
 
     const tokens = this.issueTokenPair(client.client_id, scopes || entry.scopes);
-    await this.persistRefreshTokens();
+    try {
+      await this.persistRefreshTokens();
+    } catch (error) {
+      // Roll back so the client's retry (it still has its old refresh
+      // token) succeeds instead of getting invalid_grant — a transient
+      // Upstash hiccup here shouldn't log Muse or Claude out. Safe against
+      // a concurrently-queued write too: enqueueWrite's rejection (this
+      // catch) only runs after that write already read the pre-rollback
+      // map, so there's no window where a different write could persist
+      // the rolled-back (soon to be wrong) state in between.
+      this.accessTokens.delete(tokens.access_token);
+      this.refreshTokens.delete(tokens.refresh_token!);
+      this.refreshTokens.set(refreshToken, entry);
+      throw error;
+    }
     return tokens;
   }
 
@@ -494,7 +930,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     // Check static secret first (backward compat with MCP_SECRET)
-    if (this.staticSecret && token === this.staticSecret) {
+    if (this.staticSecret && safeEqual(token, this.staticSecret)) {
       return {
         token,
         clientId: "static-secret",
@@ -506,12 +942,19 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
 
     const entry = this.accessTokens.get(token);
     if (!entry) {
-      throw new Error("Invalid access token");
+      // Must be InvalidTokenError, not a plain Error: the SDK's bearer-auth
+      // middleware only maps that type to 401 + WWW-Authenticate, which is
+      // what tells Muse/Claude to refresh. A plain Error becomes a 500,
+      // and an MCP client has no reason to refresh on a 500 — exactly
+      // what breaks reconnection after every Render free-tier spin-down,
+      // once in-memory access tokens are gone but the client still has
+      // its old one cached.
+      throw new InvalidTokenError("Invalid access token");
     }
 
     if (entry.expiresAt < Math.floor(Date.now() / 1000)) {
       this.accessTokens.delete(token);
-      throw new Error("Access token expired");
+      throw new InvalidTokenError("Access token expired");
     }
 
     return {
@@ -525,12 +968,22 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   // ── Token Revocation ───────────────────────────────────────
 
   async revokeToken(
-    _client: OAuthClientInformationFull,
+    client: OAuthClientInformationFull,
     request: OAuthTokenRevocationRequest
   ): Promise<void> {
-    this.accessTokens.delete(request.token);
-    this.refreshTokens.delete(request.token);
-    await this.persistRefreshTokens();
+    // A client may only revoke its own tokens. Per RFC 7009 this still
+    // returns success either way (no error to the caller) — we just skip
+    // the delete when the token belongs to someone else or doesn't exist,
+    // rather than letting one client revoke another's token by value.
+    const accessEntry = this.accessTokens.get(request.token);
+    if (accessEntry && accessEntry.clientId === client.client_id) {
+      this.accessTokens.delete(request.token);
+    }
+    const refreshEntry = this.refreshTokens.get(request.token);
+    if (refreshEntry && refreshEntry.clientId === client.client_id) {
+      this.refreshTokens.delete(request.token);
+      await this.persistRefreshTokens();
+    }
   }
 
   // ── Private Helpers ────────────────────────────────────────
@@ -548,6 +1001,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     this.refreshTokens.set(refreshToken, {
       clientId,
       scopes,
+      expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
     });
 
     return {
@@ -564,12 +1018,16 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
    */
   private async fetchOuraEmail(accessToken: string): Promise<string | null> {
     try {
-      const response = await fetch(`${OURA_API_BASE_URL}/personal_info`, {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "User-Agent": "oura-ring-mcp/1.0",
+      const response = await fetchWithRetry(
+        `${OURA_API_BASE_URL}/personal_info`,
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "User-Agent": "oura-ring-mcp/1.0",
+          },
         },
-      });
+        { timeoutMs: 15_000, retries: 1 }
+      );
       if (!response.ok) {
         return null;
       }
@@ -588,19 +1046,23 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     refresh_token: string;
     expires_in?: number;
   }> {
-    const response = await fetch(OURA_TOKEN_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
+    const response = await fetchWithRetry(
+      OURA_TOKEN_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          client_id: this.ouraClientId,
+          client_secret: this.ouraClientSecret,
+          redirect_uri: this.callbackUrl,
+        }),
       },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        client_id: this.ouraClientId,
-        client_secret: this.ouraClientSecret,
-        redirect_uri: this.callbackUrl,
-      }),
-    });
+      { timeoutMs: 15_000, retries: 1 }
+    );
 
     if (!response.ok) {
       const body = await response.text();
