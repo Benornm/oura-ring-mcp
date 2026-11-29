@@ -6,6 +6,7 @@ services:
     name: oura-mcp
     runtime: docker
     plan: free
+    region: frankfurt
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
@@ -23,6 +24,11 @@ services:
       - key: UPSTASH_REDIS_REST_URL
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      # AES-256-GCM key encrypting tokens at rest in Redis.
+      # Generate with: openssl rand -base64 32  (keep it backed up —
+      # losing it means stored tokens can no longer be decrypted)
+      - key: MCP_STORE_ENCRYPTION_KEY
         sync: false
       # Optional legacy static bearer (leave unset unless needed)
       - key: MCP_SECRET
