@@ -27,6 +27,7 @@ import type {
   AuthorizationParams,
 } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
+import { InvalidGrantError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type {
   OAuthClientInformationFull,
@@ -39,7 +40,12 @@ import type {
 // ─────────────────────────────────────────────────────────────
 
 const OURA_AUTHORIZE_URL = "https://cloud.ouraring.com/oauth/authorize";
-const OURA_TOKEN_URL = "https://api.ouraring.com/oauth/token";
+// Overridable for testing against mock OAuth servers.
+const OURA_TOKEN_URL =
+  process.env.OURA_TOKEN_URL ?? "https://api.ouraring.com/oauth/token";
+const OURA_API_BASE_URL =
+  process.env.OURA_API_BASE_URL ??
+  "https://api.ouraring.com/v2/usercollection";
 const OURA_SCOPES = [
   "email",
   "personal",
@@ -102,6 +108,11 @@ export interface OuraMcpOAuthProviderOptions {
   ouraClientSecret: string;
   /** Optional static secret for backward compat (MCP_SECRET) */
   staticSecret?: string;
+  /**
+   * Optional owner email for single-user deployments: when set, only the
+   * Oura account with this email may complete authorization.
+   */
+  ownerEmail?: string;
   /** Called when new Oura tokens are obtained via OAuth */
   onOuraTokens?: (accessToken: string, refreshToken: string) => void;
 }
@@ -121,6 +132,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   private ouraClientSecret: string;
   private callbackUrl: string;
   private staticSecret: string | undefined;
+  private ownerEmail: string | undefined;
   private onOuraTokens?: (accessToken: string, refreshToken: string) => void;
 
   constructor(options: OuraMcpOAuthProviderOptions) {
@@ -128,6 +140,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     this.ouraClientSecret = options.ouraClientSecret;
     this.callbackUrl = new URL("/oauth/callback", options.baseUrl).toString();
     this.staticSecret = options.staticSecret;
+    this.ownerEmail = options.ownerEmail;
     this.onOuraTokens = options.onOuraTokens;
   }
 
@@ -215,6 +228,17 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     // Exchange Oura's auth code for Oura tokens
     const ouraTokens = await this.exchangeOuraCode(ouraCode);
 
+    // Single-user enforcement: when an owner email is configured, only that
+    // Oura account may complete authorization on this server.
+    if (this.ownerEmail) {
+      const email = await this.fetchOuraEmail(ouraTokens.access_token);
+      if (!email || email.toLowerCase() !== this.ownerEmail.toLowerCase()) {
+        throw new Error(
+          "This server is restricted to its owner's Oura account"
+        );
+      }
+    }
+
     // Notify the server to update the OuraClient with the new token
     if (this.onOuraTokens) {
       this.onOuraTokens(ouraTokens.access_token, ouraTokens.refresh_token);
@@ -248,12 +272,12 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   ): Promise<string> {
     const entry = this.authCodes.get(authorizationCode);
     if (!entry || entry.clientId !== client.client_id) {
-      throw new Error("Invalid authorization code");
+      throw new InvalidGrantError("Invalid authorization code");
     }
 
     if (Date.now() - entry.createdAt > AUTH_CODE_TTL_MS) {
       this.authCodes.delete(authorizationCode);
-      throw new Error("Authorization code expired");
+      throw new InvalidGrantError("Authorization code expired");
     }
 
     return entry.codeChallenge;
@@ -270,12 +294,12 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   ): Promise<OAuthTokens> {
     const entry = this.authCodes.get(authorizationCode);
     if (!entry || entry.clientId !== client.client_id) {
-      throw new Error("Invalid authorization code");
+      throw new InvalidGrantError("Invalid authorization code");
     }
 
     if (Date.now() - entry.createdAt > AUTH_CODE_TTL_MS) {
       this.authCodes.delete(authorizationCode);
-      throw new Error("Authorization code expired");
+      throw new InvalidGrantError("Authorization code expired");
     }
 
     // Delete used code (one-time use per OAuth spec)
@@ -292,7 +316,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   ): Promise<OAuthTokens> {
     const entry = this.refreshTokens.get(refreshToken);
     if (!entry || entry.clientId !== client.client_id) {
-      throw new Error("Invalid refresh token");
+      throw new InvalidGrantError("Invalid refresh token");
     }
 
     // Rotate refresh token
@@ -310,6 +334,8 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
         token,
         clientId: "static-secret",
         scopes: [],
+        // The bearer-auth middleware rejects tokens without an expiry.
+        expiresAt: Math.floor(Date.now() / 1000) + ACCESS_TOKEN_TTL_S,
       };
     }
 
@@ -364,6 +390,28 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
       expires_in: ACCESS_TOKEN_TTL_S,
       refresh_token: refreshToken,
     };
+  }
+
+  /**
+   * Look up the email of the Oura account behind an access token
+   * (used for the single-user owner check).
+   */
+  private async fetchOuraEmail(accessToken: string): Promise<string | null> {
+    try {
+      const response = await fetch(`${OURA_API_BASE_URL}/personal_info`, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "User-Agent": "oura-ring-mcp/1.0",
+        },
+      });
+      if (!response.ok) {
+        return null;
+      }
+      const data = (await response.json()) as { email?: string };
+      return data.email ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /**

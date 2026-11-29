@@ -16,6 +16,11 @@
  *
  * Custom route:
  *   GET  /oauth/callback — Handles Oura's redirect after user authorizes
+ *
+ * A fresh McpServer instance is created per request (stateless mode) or per
+ * session (stateful mode): the MCP SDK binds a server to a single transport,
+ * so sharing one instance across requests fails with
+ * "Already connected to a transport".
  */
 import express, { Request, Response } from "express";
 import { randomUUID } from "node:crypto";
@@ -44,6 +49,9 @@ export interface HttpTransportOptions {
   ouraClient?: OuraClient;
 }
 
+/** Factory that builds a fresh McpServer (tools/resources/prompts registered) */
+export type McpServerFactory = () => McpServer;
+
 // ─────────────────────────────────────────────────────────────
 // Base URL Resolution
 // ─────────────────────────────────────────────────────────────
@@ -59,11 +67,87 @@ function resolveBaseUrl(port: number): URL {
 }
 
 // ─────────────────────────────────────────────────────────────
+// MCP Request Handlers
+// ─────────────────────────────────────────────────────────────
+
+function createMcpHandlers(
+  createServer: McpServerFactory,
+  stateless: boolean
+) {
+  const sessions = new Map<
+    string,
+    { server: McpServer; transport: StreamableHTTPServerTransport }
+  >();
+
+  const mcpHandler = async (req: Request, res: Response) => {
+    console.error(`[MCP] ${req.method} ${req.path} request received`);
+    try {
+      if (stateless) {
+        // One server + transport per request; release both when the
+        // response closes so the next request starts clean.
+        const server = createServer();
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+        });
+        res.on("close", () => {
+          void transport.close();
+          void server.close();
+        });
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+        return;
+      }
+
+      const sessionId = req.headers["mcp-session-id"] as string | undefined;
+      let entry = sessionId ? sessions.get(sessionId) : undefined;
+
+      if (!entry) {
+        const newSessionId = randomUUID();
+        const server = createServer();
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => newSessionId,
+        });
+        await server.connect(transport);
+        entry = { server, transport };
+        sessions.set(newSessionId, entry);
+        transport.onclose = () => {
+          sessions.delete(newSessionId);
+        };
+      }
+
+      await entry.transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      console.error("MCP request error:", error);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: "Internal server error",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  };
+
+  const mcpDeleteHandler = async (req: Request, res: Response) => {
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    const entry = sessionId ? sessions.get(sessionId) : undefined;
+    if (sessionId && entry) {
+      await entry.transport.close();
+      sessions.delete(sessionId);
+      res.status(200).json({ message: "Session closed" });
+    } else {
+      res.status(404).json({ error: "Session not found" });
+    }
+  };
+
+  return { mcpHandler, mcpDeleteHandler };
+}
+
+// ─────────────────────────────────────────────────────────────
 // HTTP Server
 // ─────────────────────────────────────────────────────────────
 
 export async function startHttpServer(
-  server: McpServer,
+  createServer: McpServerFactory,
   options: HttpTransportOptions = {}
 ): Promise<void> {
   const port = options.port ?? parseInt(process.env.PORT || "3000", 10);
@@ -113,6 +197,11 @@ export async function startHttpServer(
     res.json({ status: "ok", service: "oura-mcp" });
   });
 
+  const { mcpHandler, mcpDeleteHandler } = createMcpHandlers(
+    createServer,
+    stateless
+  );
+
   // ── OAuth Setup ──────────────────────────────────────────
 
   if (!hasOuraOAuth) {
@@ -140,6 +229,14 @@ export async function startHttpServer(
       });
       console.error("Static bearer token authentication enabled");
     }
+
+    // Mount MCP handlers at both / and /mcp for compatibility
+    app.post("/", mcpHandler);
+    app.get("/", mcpHandler);
+    app.delete("/", mcpDeleteHandler);
+    app.post("/mcp", mcpHandler);
+    app.get("/mcp", mcpHandler);
+    app.delete("/mcp", mcpDeleteHandler);
   } else {
     // Oura OAuth configured — set up full OAuth 2.1 flow
     const providerOptions: OuraMcpOAuthProviderOptions = {
@@ -147,6 +244,7 @@ export async function startHttpServer(
       ouraClientId: ouraClientId!,
       ouraClientSecret: ouraClientSecret!,
       staticSecret: secret,
+      ownerEmail: process.env.MCP_OWNER_EMAIL,
       onOuraTokens: (accessToken, _refreshToken) => {
         if (ouraClient) {
           ouraClient.setAccessToken(accessToken);
@@ -156,6 +254,15 @@ export async function startHttpServer(
     };
 
     const oauthProvider = new OuraMcpOAuthProvider(providerOptions);
+
+    // Single-user deployments can close dynamic client registration once
+    // their MCP client is registered (MCP_ALLOW_REGISTRATION=false).
+    if (process.env.MCP_ALLOW_REGISTRATION === "false") {
+      app.post("/register", (_req, res) => {
+        res.status(403).json({ error: "registration_closed" });
+      });
+      console.error("Dynamic client registration disabled");
+    }
 
     // Mount OAuth endpoints (metadata, authorize, token, register, revoke)
     // resourceServerUrl is set to baseUrl (root) so Claude.ai can find
@@ -204,7 +311,7 @@ export async function startHttpServer(
           `<html><body>
             <h2>Authorization error</h2>
             <p>${err instanceof Error ? err.message : String(err)}</p>
-            <p>Please try again.</p>
+            <p>You can close this window.</p>
           </body></html>`
         );
       }
@@ -212,63 +319,6 @@ export async function startHttpServer(
 
     // Protect MCP endpoint with bearer auth
     const bearerAuth = requireBearerAuth({ verifier: oauthProvider });
-
-    // ── MCP Endpoint ─────────────────────────────────────────
-
-    const transports = new Map<string, StreamableHTTPServerTransport>();
-
-    // MCP endpoint at root (/) for Claude.ai compatibility
-    // Also handle /mcp for backward compatibility with existing configs
-    const mcpHandler = async (req: Request, res: Response) => {
-      console.error(`[MCP] ${req.method} ${req.path} request received`);
-      try {
-        const sessionId = req.headers["mcp-session-id"] as string | undefined;
-        let transport: StreamableHTTPServerTransport;
-
-        if (stateless) {
-          transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: undefined,
-          });
-          await server.connect(transport);
-        } else {
-          if (sessionId && transports.has(sessionId)) {
-            transport = transports.get(sessionId)!;
-          } else {
-            const newSessionId = randomUUID();
-            transport = new StreamableHTTPServerTransport({
-              sessionIdGenerator: () => newSessionId,
-            });
-            await server.connect(transport);
-            transports.set(newSessionId, transport);
-            transport.onclose = () => {
-              transports.delete(newSessionId);
-            };
-          }
-        }
-
-        await transport.handleRequest(req, res, req.body);
-      } catch (error) {
-        console.error("MCP request error:", error);
-        if (!res.headersSent) {
-          res.status(500).json({
-            error: "Internal server error",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    };
-
-    const mcpDeleteHandler = async (req: Request, res: Response) => {
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      if (sessionId && transports.has(sessionId)) {
-        const transport = transports.get(sessionId)!;
-        await transport.close();
-        transports.delete(sessionId);
-        res.status(200).json({ message: "Session closed" });
-      } else {
-        res.status(404).json({ error: "Session not found" });
-      }
-    };
 
     // Mount MCP handlers at both / and /mcp for compatibility
     app.post("/", bearerAuth, mcpHandler);
@@ -282,70 +332,6 @@ export async function startHttpServer(
     if (secret) {
       console.error("Static MCP_SECRET also accepted as bearer token");
     }
-  }
-
-  // If no OAuth setup, still need the MCP endpoint (with simple auth or none)
-  if (!hasOuraOAuth) {
-    const transports = new Map<string, StreamableHTTPServerTransport>();
-
-    const mcpHandler = async (req: Request, res: Response) => {
-      console.error(`[MCP] ${req.method} ${req.path} request received`);
-      try {
-        const sessionId = req.headers["mcp-session-id"] as string | undefined;
-        let transport: StreamableHTTPServerTransport;
-
-        if (stateless) {
-          transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: undefined,
-          });
-          await server.connect(transport);
-        } else {
-          if (sessionId && transports.has(sessionId)) {
-            transport = transports.get(sessionId)!;
-          } else {
-            const newSessionId = randomUUID();
-            transport = new StreamableHTTPServerTransport({
-              sessionIdGenerator: () => newSessionId,
-            });
-            await server.connect(transport);
-            transports.set(newSessionId, transport);
-            transport.onclose = () => {
-              transports.delete(newSessionId);
-            };
-          }
-        }
-
-        await transport.handleRequest(req, res, req.body);
-      } catch (error) {
-        console.error("MCP request error:", error);
-        if (!res.headersSent) {
-          res.status(500).json({
-            error: "Internal server error",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    };
-
-    const mcpDeleteHandler = async (req: Request, res: Response) => {
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-      if (sessionId && transports.has(sessionId)) {
-        const transport = transports.get(sessionId)!;
-        await transport.close();
-        transports.delete(sessionId);
-        res.status(200).json({ message: "Session closed" });
-      } else {
-        res.status(404).json({ error: "Session not found" });
-      }
-    };
-
-    // Mount MCP handlers at both / and /mcp for compatibility
-    app.post("/", mcpHandler);
-    app.get("/", mcpHandler);
-    app.delete("/", mcpDeleteHandler);
-    app.post("/mcp", mcpHandler);
-    app.get("/mcp", mcpHandler);
-    app.delete("/mcp", mcpDeleteHandler);
   }
 
   // Start listening

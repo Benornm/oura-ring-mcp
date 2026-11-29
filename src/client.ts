@@ -6,7 +6,10 @@
 import type { components } from "./types/oura-api.js";
 import { OuraApiError } from "./utils/errors.js";
 
-const BASE_URL = "https://api.ouraring.com/v2/usercollection";
+// Overridable for testing (mock servers) and Oura's sandbox environment.
+const BASE_URL =
+  process.env.OURA_API_BASE_URL ??
+  "https://api.ouraring.com/v2/usercollection";
 
 /**
  * Add days to a YYYY-MM-DD date string
@@ -76,6 +79,8 @@ export class OuraClient {
     const response = await fetch(url.toString(), {
       headers: {
         Authorization: `Bearer ${this.accessToken}`,
+        // Oura requires a non-empty User-Agent; requests without one may 403.
+        "User-Agent": "oura-ring-mcp/1.0",
       },
     });
 
@@ -87,12 +92,36 @@ export class OuraClient {
     return response.json() as Promise<T>;
   }
 
+  /**
+   * Fetch a collection endpoint, following next_token pagination so results
+   * are never silently truncated to the first page.
+   */
+  private async fetchCollection<T>(
+    endpoint: string,
+    params?: Record<string, string>
+  ): Promise<OuraResponse<T>> {
+    const merged: T[] = [];
+    let nextToken: string | null | undefined;
+
+    do {
+      const pageParams: Record<string, string> = { ...(params ?? {}) };
+      if (nextToken) {
+        pageParams.next_token = nextToken;
+      }
+      const page = await this.fetch<OuraResponse<T>>(endpoint, pageParams);
+      merged.push(...page.data);
+      nextToken = page.next_token;
+    } while (nextToken);
+
+    return { data: merged, next_token: null };
+  }
+
   // ─────────────────────────────────────────────────────────────
   // Sleep endpoints
   // ─────────────────────────────────────────────────────────────
 
   async getDailySleep(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<DailySleep>>("daily_sleep", {
+    return this.fetchCollection<DailySleep>("daily_sleep", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -111,7 +140,7 @@ export class OuraClient {
       queryEnd = addDays(endDate, 1);
     }
 
-    const response = await this.fetch<OuraResponse<SleepSession>>("sleep", {
+    const response = await this.fetchCollection<SleepSession>("sleep", {
       start_date: queryStart,
       end_date: queryEnd,
     });
@@ -131,7 +160,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getDailyReadiness(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<DailyReadiness>>("daily_readiness", {
+    return this.fetchCollection<DailyReadiness>("daily_readiness", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -154,7 +183,7 @@ export class OuraClient {
       queryEnd = addDays(endDate, 1);
     }
 
-    const response = await this.fetch<OuraResponse<DailyActivity>>("daily_activity", {
+    const response = await this.fetchCollection<DailyActivity>("daily_activity", {
       start_date: queryStart,
       end_date: queryEnd,
     });
@@ -174,7 +203,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getDailyStress(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<DailyStress>>("daily_stress", {
+    return this.fetchCollection<DailyStress>("daily_stress", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -185,9 +214,12 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getHeartRate(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<HeartRate>>("heartrate", {
-      start_date: startDate,
-      end_date: endDate,
+    // The heartrate endpoint is datetime-bounded, unlike the daily endpoints:
+    // it silently ignores start_date/end_date (issue #12). Interpret the
+    // requested dates as UTC days; samples carry their own timezone offsets.
+    return this.fetchCollection<HeartRate>("heartrate", {
+      start_datetime: `${startDate}T00:00:00Z`,
+      end_datetime: `${endDate}T23:59:59Z`,
     });
   }
 
@@ -208,7 +240,7 @@ export class OuraClient {
       queryEnd = addDays(endDate, 1);
     }
 
-    const response = await this.fetch<OuraResponse<Workout>>("workout", {
+    const response = await this.fetchCollection<Workout>("workout", {
       start_date: queryStart,
       end_date: queryEnd,
     });
@@ -228,7 +260,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getDailySpo2(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<DailySpo2>>("daily_spo2", {
+    return this.fetchCollection<DailySpo2>("daily_spo2", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -239,7 +271,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getVO2Max(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<VO2Max>>("vO2_max", {
+    return this.fetchCollection<VO2Max>("vO2_max", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -250,7 +282,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getDailyResilience(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<DailyResilience>>("daily_resilience", {
+    return this.fetchCollection<DailyResilience>("daily_resilience", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -261,7 +293,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getDailyCardiovascularAge(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<DailyCardiovascularAge>>("daily_cardiovascular_age", {
+    return this.fetchCollection<DailyCardiovascularAge>("daily_cardiovascular_age", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -284,7 +316,7 @@ export class OuraClient {
       queryEnd = addDays(endDate, 1);
     }
 
-    const response = await this.fetch<OuraResponse<Tag>>("tag", {
+    const response = await this.fetchCollection<Tag>("tag", {
       start_date: queryStart,
       end_date: queryEnd,
     });
@@ -313,7 +345,7 @@ export class OuraClient {
       queryEnd = addDays(endDate, 3);
     }
 
-    const response = await this.fetch<OuraResponse<EnhancedTag>>("enhanced_tag", {
+    const response = await this.fetchCollection<EnhancedTag>("enhanced_tag", {
       start_date: queryStart,
       end_date: queryEnd,
     });
@@ -346,7 +378,7 @@ export class OuraClient {
       queryEnd = addDays(endDate, 1);
     }
 
-    const response = await this.fetch<OuraResponse<Session>>("session", {
+    const response = await this.fetchCollection<Session>("session", {
       start_date: queryStart,
       end_date: queryEnd,
     });
@@ -366,7 +398,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getRestModePeriods(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<RestModePeriod>>("rest_mode_period", {
+    return this.fetchCollection<RestModePeriod>("rest_mode_period", {
       start_date: startDate,
       end_date: endDate,
     });
@@ -378,7 +410,7 @@ export class OuraClient {
 
   async getRingConfiguration() {
     // This endpoint returns all rings without date params
-    return this.fetch<OuraResponse<RingConfiguration>>("ring_configuration");
+    return this.fetchCollection<RingConfiguration>("ring_configuration");
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -386,7 +418,7 @@ export class OuraClient {
   // ─────────────────────────────────────────────────────────────
 
   async getSleepTime(startDate: string, endDate: string) {
-    return this.fetch<OuraResponse<SleepTime>>("sleep_time", {
+    return this.fetchCollection<SleepTime>("sleep_time", {
       start_date: startDate,
       end_date: endDate,
     });

@@ -137,17 +137,23 @@ if (!accessToken && useHttpTransport) {
   );
 }
 
-const server = new McpServer({
-  name: "oura-mcp",
-  version: VERSION,
-});
-
 const ouraClient = new OuraClient({ accessToken: accessToken ?? "" });
 
-// Register all tools, resources, and prompts with the server
-registerTools(server, ouraClient);
-registerResources(server, ouraClient);
-registerPrompts(server);
+/**
+ * Build a fresh McpServer with all tools, resources, and prompts registered.
+ * HTTP transport needs one instance per request/session (the SDK binds a
+ * server to a single transport); stdio uses a single instance.
+ */
+function createOuraServer(): McpServer {
+  const server = new McpServer({
+    name: "oura-mcp",
+    version: VERSION,
+  });
+  registerTools(server, ouraClient);
+  registerResources(server, ouraClient);
+  registerPrompts(server);
+  return server;
+}
 
 // ─────────────────────────────────────────────────────────────
 // Start Server
@@ -157,9 +163,10 @@ async function main() {
   if (useHttpTransport) {
     // HTTP transport for remote deployment
     const { startHttpServer } = await import("./transports/http.js");
-    await startHttpServer(server, { ouraClient });
+    await startHttpServer(createOuraServer, { ouraClient });
   } else {
     // Stdio transport for local use (Claude Desktop)
+    const server = createOuraServer();
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error("Oura MCP server running on stdio");

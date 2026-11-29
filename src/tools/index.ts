@@ -2605,8 +2605,9 @@ export function registerTools(server: McpServer, client: OuraClient) {
         if (response.weight !== undefined) {
           lines.push(`- **Weight:** ${response.weight} kg`);
         }
-        if (response.height !== undefined) {
-          lines.push(`- **Height:** ${response.height} cm`);
+        if (response.height != null) {
+          // Oura API returns height in metres; render as centimetres
+          lines.push(`- **Height:** ${Math.round(response.height * 100)} cm`);
         }
         if (response.biological_sex) {
           lines.push(`- **Biological Sex:** ${response.biological_sex}`);

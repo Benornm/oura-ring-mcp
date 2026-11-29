@@ -72,6 +72,8 @@ describe("OuraClient", () => {
         expect.objectContaining({
           headers: {
             Authorization: `Bearer ${TEST_TOKEN}`,
+            // Oura requires a non-empty User-Agent header
+            "User-Agent": "oura-ring-mcp/1.0",
           },
         })
       );
