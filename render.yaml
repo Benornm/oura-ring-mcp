@@ -1,0 +1,33 @@
+# Render Blueprint — free tier, single-user Oura MCP server.
+# Deploy: Render Dashboard -> New -> Blueprint -> select this repo.
+# Fill the sync:false values in the dashboard; never commit real secrets.
+services:
+  - type: web
+    name: oura-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # From your Oura OAuth app (redirect URI must be
+      # https://<your-service>.onrender.com/oauth/callback)
+      - key: OURA_CLIENT_ID
+        sync: false
+      - key: OURA_CLIENT_SECRET
+        sync: false
+      # Single-user lock: only this Oura account may authorize
+      - key: MCP_OWNER_EMAIL
+        sync: false
+      # Upstash Redis (free tier) REST credentials for OAuth state persistence
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      # Optional legacy static bearer (leave unset unless needed)
+      - key: MCP_SECRET
+        sync: false
+      # Set to false after your MCP client has registered, to close
+      # dynamic client registration
+      - key: MCP_ALLOW_REGISTRATION
+        value: "true"

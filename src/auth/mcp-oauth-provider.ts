@@ -34,6 +34,10 @@ import type {
   OAuthTokens,
   OAuthTokenRevocationRequest,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import {
+  MemoryKeyValueStore,
+  type KeyValueStore,
+} from "./kv-store.js";
 
 // ─────────────────────────────────────────────────────────────
 // Oura OAuth Constants
@@ -95,6 +99,22 @@ interface RefreshTokenEntry {
 const AUTH_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const ACCESS_TOKEN_TTL_S = 3600; // 1 hour
 
+// Keys for the durable collections mirrored into the key-value store.
+// Only long-lived state is persisted: registered clients, refresh tokens,
+// and the owner's Oura tokens. Auth codes, pending authorizations and
+// access tokens are short-lived and intentionally memory-only.
+const CLIENTS_KEY = "oauth:clients";
+const REFRESH_TOKENS_KEY = "oauth:refresh_tokens";
+const OURA_TOKENS_KEY = "oura:tokens";
+
+/** The owner's Oura tokens as persisted across restarts */
+export interface StoredOuraTokens {
+  accessToken: string;
+  refreshToken: string;
+  /** Epoch seconds when the access token expires (0 = unknown) */
+  expiresAt: number;
+}
+
 // ─────────────────────────────────────────────────────────────
 // Provider Options
 // ─────────────────────────────────────────────────────────────
@@ -113,6 +133,11 @@ export interface OuraMcpOAuthProviderOptions {
    * Oura account with this email may complete authorization.
    */
   ownerEmail?: string;
+  /**
+   * Optional durable store for OAuth state (clients, refresh tokens, Oura
+   * tokens). Defaults to in-memory, which loses state on restart.
+   */
+  store?: KeyValueStore;
   /** Called when new Oura tokens are obtained via OAuth */
   onOuraTokens?: (accessToken: string, refreshToken: string) => void;
 }
@@ -133,6 +158,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   private callbackUrl: string;
   private staticSecret: string | undefined;
   private ownerEmail: string | undefined;
+  private store: KeyValueStore;
   private onOuraTokens?: (accessToken: string, refreshToken: string) => void;
 
   constructor(options: OuraMcpOAuthProviderOptions) {
@@ -141,7 +167,127 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     this.callbackUrl = new URL("/oauth/callback", options.baseUrl).toString();
     this.staticSecret = options.staticSecret;
     this.ownerEmail = options.ownerEmail;
+    this.store = options.store ?? new MemoryKeyValueStore();
     this.onOuraTokens = options.onOuraTokens;
+  }
+
+  // ── Persistence ────────────────────────────────────────────
+
+  /**
+   * Load durable state (registered clients, refresh tokens) from the store
+   * into memory. Call once at startup; failures are logged, not fatal.
+   */
+  async hydrate(): Promise<void> {
+    try {
+      const clientsJson = await this.store.get(CLIENTS_KEY);
+      if (clientsJson) {
+        const clients = JSON.parse(clientsJson) as OAuthClientInformationFull[];
+        for (const client of clients) {
+          this.clients.set(client.client_id, client);
+        }
+      }
+      const refreshJson = await this.store.get(REFRESH_TOKENS_KEY);
+      if (refreshJson) {
+        const entries = JSON.parse(refreshJson) as Record<
+          string,
+          RefreshTokenEntry
+        >;
+        for (const [token, entry] of Object.entries(entries)) {
+          this.refreshTokens.set(token, entry);
+        }
+      }
+      if (this.clients.size || this.refreshTokens.size) {
+        console.error(
+          `OAuth state restored: ${this.clients.size} client(s), ` +
+            `${this.refreshTokens.size} refresh token(s)`
+        );
+      }
+    } catch (error) {
+      console.error("Failed to restore OAuth state from store:", error);
+    }
+  }
+
+  private async persistClients(): Promise<void> {
+    try {
+      await this.store.set(
+        CLIENTS_KEY,
+        JSON.stringify([...this.clients.values()])
+      );
+    } catch (error) {
+      console.error("Failed to persist OAuth clients:", error);
+    }
+  }
+
+  private async persistRefreshTokens(): Promise<void> {
+    try {
+      await this.store.set(
+        REFRESH_TOKENS_KEY,
+        JSON.stringify(Object.fromEntries(this.refreshTokens))
+      );
+    } catch (error) {
+      console.error("Failed to persist refresh tokens:", error);
+    }
+  }
+
+  private async persistOuraTokens(tokens: StoredOuraTokens): Promise<void> {
+    try {
+      await this.store.set(OURA_TOKENS_KEY, JSON.stringify(tokens));
+    } catch (error) {
+      console.error("Failed to persist Oura tokens:", error);
+    }
+  }
+
+  /** Read the owner's persisted Oura tokens, if any. */
+  async getPersistedOuraTokens(): Promise<StoredOuraTokens | null> {
+    try {
+      const json = await this.store.get(OURA_TOKENS_KEY);
+      return json ? (JSON.parse(json) as StoredOuraTokens) : null;
+    } catch (error) {
+      console.error("Failed to read persisted Oura tokens:", error);
+      return null;
+    }
+  }
+
+  /**
+   * Refresh the owner's Oura tokens with Oura's token endpoint and persist
+   * the rotated pair. Used at startup when the stored access token expired
+   * while the server was asleep.
+   */
+  async refreshOuraTokens(refreshToken: string): Promise<StoredOuraTokens> {
+    const response = await fetch(OURA_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: this.ouraClientId,
+        client_secret: this.ouraClientSecret,
+      }),
+    });
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`Oura token refresh failed: ${response.status} ${body}`);
+    }
+
+    const data = (await response.json()) as {
+      access_token: string;
+      refresh_token: string;
+      expires_in?: number;
+    };
+
+    const tokens: StoredOuraTokens = {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      expiresAt: data.expires_in
+        ? Math.floor(Date.now() / 1000) + data.expires_in
+        : 0,
+    };
+    await this.persistOuraTokens(tokens);
+    console.error("Oura tokens refreshed and persisted");
+    return tokens;
   }
 
   // ── Client Registration Store ──────────────────────────────
@@ -168,6 +314,10 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
         };
         self.clients.set(clientId, client);
         console.error(`OAuth client registered: ${clientId}`);
+        // Registration is synchronous in the SDK store interface; persist
+        // in the background. The record is also persisted (awaited) when
+        // the client completes its first token exchange.
+        void self.persistClients();
         return client;
       },
     };
@@ -239,6 +389,17 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
       }
     }
 
+    // Persist the owner's Oura tokens (survive restarts) and the client
+    // record of the client that completed this flow.
+    await this.persistOuraTokens({
+      accessToken: ouraTokens.access_token,
+      refreshToken: ouraTokens.refresh_token,
+      expiresAt: ouraTokens.expires_in
+        ? Math.floor(Date.now() / 1000) + ouraTokens.expires_in
+        : 0,
+    });
+    await this.persistClients();
+
     // Notify the server to update the OuraClient with the new token
     if (this.onOuraTokens) {
       this.onOuraTokens(ouraTokens.access_token, ouraTokens.refresh_token);
@@ -305,7 +466,9 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     // Delete used code (one-time use per OAuth spec)
     this.authCodes.delete(authorizationCode);
 
-    return this.issueTokenPair(client.client_id, entry.scopes);
+    const tokens = this.issueTokenPair(client.client_id, entry.scopes);
+    await this.persistRefreshTokens();
+    return tokens;
   }
 
   async exchangeRefreshToken(
@@ -322,7 +485,9 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     // Rotate refresh token
     this.refreshTokens.delete(refreshToken);
 
-    return this.issueTokenPair(client.client_id, scopes || entry.scopes);
+    const tokens = this.issueTokenPair(client.client_id, scopes || entry.scopes);
+    await this.persistRefreshTokens();
+    return tokens;
   }
 
   // ── Token Verification ─────────────────────────────────────
@@ -365,6 +530,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   ): Promise<void> {
     this.accessTokens.delete(request.token);
     this.refreshTokens.delete(request.token);
+    await this.persistRefreshTokens();
   }
 
   // ── Private Helpers ────────────────────────────────────────
@@ -420,6 +586,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   private async exchangeOuraCode(code: string): Promise<{
     access_token: string;
     refresh_token: string;
+    expires_in?: number;
   }> {
     const response = await fetch(OURA_TOKEN_URL, {
       method: "POST",
@@ -453,6 +620,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     return {
       access_token: data.access_token,
       refresh_token: data.refresh_token,
+      expires_in: data.expires_in,
     };
   }
 }

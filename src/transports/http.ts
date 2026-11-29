@@ -32,6 +32,7 @@ import {
   OuraMcpOAuthProvider,
   type OuraMcpOAuthProviderOptions,
 } from "../auth/mcp-oauth-provider.js";
+import { createStoreFromEnv } from "../auth/kv-store.js";
 import type { OuraClient } from "../client.js";
 
 // ─────────────────────────────────────────────────────────────
@@ -59,6 +60,9 @@ export type McpServerFactory = () => McpServer;
 function resolveBaseUrl(port: number): URL {
   if (process.env.BASE_URL) {
     return new URL(process.env.BASE_URL);
+  }
+  if (process.env.RENDER_EXTERNAL_URL) {
+    return new URL(process.env.RENDER_EXTERNAL_URL);
   }
   if (process.env.RAILWAY_PUBLIC_DOMAIN) {
     return new URL(`https://${process.env.RAILWAY_PUBLIC_DOMAIN}`);
@@ -245,6 +249,7 @@ export async function startHttpServer(
       ouraClientSecret: ouraClientSecret!,
       staticSecret: secret,
       ownerEmail: process.env.MCP_OWNER_EMAIL,
+      store: createStoreFromEnv(),
       onOuraTokens: (accessToken, _refreshToken) => {
         if (ouraClient) {
           ouraClient.setAccessToken(accessToken);
@@ -254,6 +259,34 @@ export async function startHttpServer(
     };
 
     const oauthProvider = new OuraMcpOAuthProvider(providerOptions);
+
+    // Restore durable OAuth state (clients, refresh tokens) and the owner's
+    // Oura tokens, so restarts and free-tier spin-downs don't force the
+    // owner through the authorization flow again.
+    await oauthProvider.hydrate();
+    if (ouraClient) {
+      const stored = await oauthProvider.getPersistedOuraTokens();
+      if (stored) {
+        let accessToken = stored.accessToken;
+        const nowS = Math.floor(Date.now() / 1000);
+        if (stored.expiresAt && stored.expiresAt < nowS + 60) {
+          try {
+            const fresh = await oauthProvider.refreshOuraTokens(
+              stored.refreshToken
+            );
+            accessToken = fresh.accessToken;
+          } catch (error) {
+            console.error(
+              "Stored Oura token expired and refresh failed; " +
+                "re-authorization will be required:",
+              error
+            );
+          }
+        }
+        ouraClient.setAccessToken(accessToken);
+        console.error("OuraClient restored from persisted OAuth tokens");
+      }
+    }
 
     // Single-user deployments can close dynamic client registration once
     // their MCP client is registered (MCP_ALLOW_REGISTRATION=false).
